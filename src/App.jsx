@@ -6410,7 +6410,13 @@ function GamesManager({ leagueMeta, weekCache, loadWeek, saveWeekGames, cleanOrp
 
       const params = new URLSearchParams({ apiKey: key, regions: "us", markets: "spreads", oddsFormat: "american" });
       if (from) params.set("commenceTimeFrom", `${from}T00:00:00Z`);
-      if (to)   params.set("commenceTimeTo",   `${to}T23:59:59Z`);
+      if (to) {
+        // Evening kickoffs in US time zones fall on the NEXT UTC day (7pm CST = 01:00Z),
+        // so pad the end of the window to 09:00Z the day after `to`.
+        const padded = new Date(`${to}T00:00:00Z`);
+        padded.setUTCDate(padded.getUTCDate() + 1);
+        params.set("commenceTimeTo", `${padded.toISOString().slice(0, 10)}T09:00:00Z`);
+      }
       const res = await fetch(`https://api.the-odds-api.com/v4/sports/americanfootball_ncaaf/odds?${params}`);
       if (!res.ok) { setOddsError(`Odds API error ${res.status} — check your key and try again.`); return; }
       const data = await res.json();
@@ -6420,13 +6426,19 @@ function GamesManager({ leagueMeta, weekCache, loadWeek, saveWeekGames, cleanOrp
         .catch(() => ({ networks: {}, teams: {}, neutralGames: new Set() }));
 
       const enriched = [];
+      const noLine = [];
       for (const ev of data) {
-        const spreadsMarket = ev.bookmakers?.[0]?.markets?.find((m) => m.key === "spreads");
-        if (!spreadsMarket) continue;
         const home = ev.home_team, away = ev.away_team;
-        const homeOut = spreadsMarket.outcomes?.find((o) => o.name === home);
-        const awayOut = spreadsMarket.outcomes?.find((o) => o.name === away);
-        if (!homeOut || !awayOut) continue;
+        // Scan every bookmaker (not just the first) for a usable spreads market.
+        let homeOut = null, awayOut = null;
+        for (const bk of ev.bookmakers || []) {
+          const m = bk.markets?.find((mk) => mk.key === "spreads");
+          if (!m) continue;
+          const h = m.outcomes?.find((o) => o.name === home);
+          const a2 = m.outcomes?.find((o) => o.name === away);
+          if (h && a2 && typeof h.point === "number") { homeOut = h; awayOut = a2; break; }
+        }
+        if (!homeOut || !awayOut) { noLine.push(`${away} @ ${home}`); continue; }
         const homePoint = homeOut.point;
         const homeKey = home.toLowerCase(), awayKey = away.toLowerCase();
         const ht = espnTeams[homeKey] || {}, at = espnTeams[awayKey] || {};
@@ -6453,6 +6465,7 @@ function GamesManager({ leagueMeta, weekCache, loadWeek, saveWeekGames, cleanOrp
       setWeekDatesFrom(from); setWeekDatesTo(to);
       setImportPreview(enriched);
       setImportSelected({});
+      if (noLine.length) setOddsError(`${noLine.length} game(s) listed by the Odds API have no spread posted yet and were skipped: ${noLine.slice(0, 6).join("; ")}${noLine.length > 6 ? "…" : ""}`);
     } catch (e) {
       setOddsError(`Error: ${e?.message || "Unknown error"}`);
     } finally {
