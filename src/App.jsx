@@ -2194,6 +2194,17 @@ export default function App() {
     };
   }, [phase, selectedPlayoffYear, activeTab]);
 
+  // Auto-grade playoff picks once the final CFP field is released (throttled).
+  useEffect(() => {
+    if (phase !== "app" || selectedPlayoffYear == null) return;
+    const board = playoffCache[selectedPlayoffYear];
+    if (!board || board.teams.every((t) => t.madePlayoff != null)) return;
+    const key = `pf-grade-${selectedPlayoffYear}`;
+    if (Date.now() - (playoffRefreshThrottleRef.current[key] || 0) < 15 * 60 * 1000) return;
+    playoffRefreshThrottleRef.current[key] = Date.now();
+    autoGradePlayoff(selectedPlayoffYear).catch(() => {});
+  }, [phase, selectedPlayoffYear, playoffCache]);
+
   async function savePlayoffPicks(year, picks) {
     const mySlug = slugify(myName);
     const payload = { name: myName, picks, submittedAt: Date.now() };
@@ -2297,6 +2308,31 @@ export default function App() {
     const r = await storage.set(`playoff:${year}:board`, JSON.stringify(payload), true).catch(() => null);
     if (r) setPlayoffCache((prev) => ({ ...prev, [year]: payload }));
     return { matched, total: board.teams.length, unmatched, sampleEspnKeys: Object.keys(espnDates).slice(0, 8) };
+  }
+
+  // Grade the playoff board from ESPN's final CFP ranking (top 12 = in the field).
+  // force=true (commish button) returns the result without saving or requiring "final".
+  async function autoGradePlayoff(year, force = false) {
+    const board = playoffCache[year];
+    if (!board) return null;
+    if (!force && board.teams.every((t) => t.madePlayoff != null)) return null;
+    const cfp = await fetchCfpField();
+    if (!cfp || cfp.count < 12) return { ok: false, reason: "ESPN doesn't have a 12-team CFP ranking yet." };
+    const statuses = {};
+    const unmatched = [];
+    board.teams.forEach((t) => {
+      const made = cfp.keys.has(normalizeTeamName(t.school));
+      statuses[t.id] = made;
+    });
+    const matchedAny = board.teams.some((t) => statuses[t.id]);
+    if (!matchedAny) return { ok: false, reason: "No board teams matched the CFP top 12 — check team names." };
+    if (!force) {
+      if (!cfp.final) return { ok: false, reason: "CFP ranking isn't the final selection-day release yet." };
+      const teams = board.teams.map((t) => ({ ...t, madePlayoff: statuses[t.id] }));
+      const saved = await savePlayoffResults(year, teams);
+      return { ok: saved, saved, statuses, final: true };
+    }
+    return { ok: true, statuses, final: cfp.final, headline: cfp.headline, date: cfp.date, unmatched };
   }
 
   async function savePlayoffResults(year, teamsWithMadePlayoff) {
@@ -3195,6 +3231,7 @@ export default function App() {
             savePlayoffBoard={savePlayoffBoard}
             togglePlayoffLock={togglePlayoffLock}
             savePlayoffResults={savePlayoffResults}
+            autoGradePlayoff={autoGradePlayoff}
             moneyData={moneyData}
             loadMoneyData={loadMoneyData}
             saveMoneySettings={saveMoneySettings}
@@ -5166,6 +5203,7 @@ function CommishTab({
   savePlayoffBoard,
   togglePlayoffLock,
   savePlayoffResults,
+  autoGradePlayoff,
   moneyData,
   loadMoneyData,
   saveMoneySettings,
@@ -5487,6 +5525,7 @@ function CommishTab({
           playoffCache={playoffCache}
           loadPlayoff={loadPlayoff}
           savePlayoffResults={savePlayoffResults}
+          autoGradePlayoff={autoGradePlayoff}
         />
       )}
       {mode === "money" && (
@@ -6052,6 +6091,33 @@ function normalizeTeamName(s) {
 // per team: wins, losses, and total scheduled games. Conference championship games
 // (seasontype=3) and bowls/playoff (seasontype=4) are excluded by only requesting
 // seasontype=2. Returns { "alabama": { wins, losses, scheduled, completed }, ... }
+// Pull the College Football Playoff committee ranking from ESPN. The top 12 are
+// the playoff field. `final` is true only for the selection-day (Sunday, December)
+// release, so interim Tuesday rankings never grade anything automatically.
+async function fetchCfpField() {
+  try {
+    const res = await fetch("https://site.api.espn.com/apis/site/v2/sports/football/college-football/rankings");
+    if (!res.ok) return null;
+    const data = await res.json();
+    const poll = (data.rankings || []).find((r) => /playoff|cfp/i.test(`${r.name || ""} ${r.shortName || ""} ${r.type || ""}`));
+    if (!poll || !Array.isArray(poll.ranks)) return null;
+    const top = poll.ranks.filter((r) => (r.current ?? r.rank) <= 12);
+    const keys = new Set();
+    top.forEach((r) => {
+      const t = r.team || {};
+      [t.location, t.displayName, t.name, t.shortDisplayName, t.nickname && t.location ? `${t.location}` : null]
+        .filter(Boolean).forEach((v) => keys.add(normalizeTeamName(v)));
+    });
+    const dateStr = poll.date || poll.lastUpdated || data.date || "";
+    const d = dateStr ? new Date(dateStr) : null;
+    // Selection-day release: a Sunday in December (venue-local Sunday; allow UTC drift).
+    const final = !!d && !isNaN(d) && d.getUTCMonth() === 11 && [0, 1].includes(d.getUTCDay());
+    return { keys, count: top.length, final, headline: poll.headline || poll.name || "CFP rankings", date: dateStr };
+  } catch {
+    return null;
+  }
+}
+
 async function fetchTeamRecords(year) {
   const records = {}; // normalizedName -> { wins, losses, scheduled, completed }
   function ensure(key) {
@@ -9087,11 +9153,12 @@ function PlayoffBoardManager({ leagueMeta, playoffCache, loadPlayoff, savePlayof
   );
 }
 
-function PlayoffResultsManager({ leagueMeta, playoffCache, loadPlayoff, savePlayoffResults }) {
+function PlayoffResultsManager({ leagueMeta, playoffCache, loadPlayoff, savePlayoffResults, autoGradePlayoff }) {
   const years = leagueMeta.playoffYears || [];
   const [selectedYear, setSelectedYear] = useState(years.length ? Math.max(...years) : null);
   const [statuses, setStatuses] = useState({}); // teamId -> "yes" | "no" | ""
   const [busy, setBusy] = useState(false);
+  const [autoNote, setAutoNote] = useState(null);
   const board = selectedYear != null ? playoffCache[selectedYear] : null;
 
   useEffect(() => {
@@ -9133,6 +9200,21 @@ function PlayoffResultsManager({ leagueMeta, playoffCache, loadPlayoff, savePlay
             Mark each team yes/no once the playoff field is announced. Picks grade automatically into the main
             standings total.
           </div>
+          <SecondaryButton
+            full
+            disabled={busy}
+            onClick={async () => {
+              setBusy(true);
+              const r = await autoGradePlayoff(selectedYear, true).catch(() => null);
+              setBusy(false);
+              if (!r || !r.ok) { setAutoNote(r?.reason || "Couldn't reach ESPN — try again."); return; }
+              setStatuses(Object.fromEntries(Object.entries(r.statuses).map(([id, made]) => [id, made ? "yes" : "no"])));
+              setAutoNote(`Filled from ESPN "${r.headline}"${r.final ? "" : " (NOT the final selection-day ranking — double-check)"}. Review, then Save results.`);
+            }}
+          >
+            Auto-fill from CFP rankings
+          </SecondaryButton>
+          {autoNote && <div className="text-xs" style={{ color: COLORS.muted }}>{autoNote}</div>}
           <div className="space-y-2">
             {board.teams.map((t) => (
               <div key={t.id} className="flex items-center gap-2 px-3 py-2" style={{ background: COLORS.fieldDeep, border: `1px solid ${COLORS.line}` }}>
