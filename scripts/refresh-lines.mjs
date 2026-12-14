@@ -1,11 +1,13 @@
 // Scheduled line refresh. Runs hourly from GitHub Actions.
-// For every un-graded game whose kickoff is within WINDOW_HOURS (and hasn't
-// kicked off), pull the consensus (median) spread from the Odds API ONCE.
+// Each game gets exactly ONE refresh, when it reaches 72h before kickoff, and only
+// if its initial line was set earlier than that. After that the spread is locked.
+// Pulls the consensus (median) spread from the Odds API.
 // Picks are never erased. If the line moved, the game gets a `lineChange`
 // record that the app shows as "was → now" and uses to alert players.
 import { readFileSync } from "node:fs";
 
 export const WINDOW_HOURS = 72;
+export const GRACE_HOURS = 6; // if the job misses the window by more than this, the line simply stays locked
 
 export function normName(s) {
   return String(s || "").toLowerCase().normalize("NFD").replace(/[̀-ͯ]/g, "")
@@ -45,8 +47,15 @@ export function findEvent(game, events) {
 export function refreshGame(game, events, now = Date.now()) {
   if (game.lineRefreshedAt) return null;
   if (!game.kickoffISO) return null;
-  const msToKick = new Date(game.kickoffISO).getTime() - now;
-  if (msToKick <= 0 || msToKick > WINDOW_HOURS * 3600e3) return null;
+  const kick = new Date(game.kickoffISO).getTime();
+  const msToKick = kick - now;
+  // The ONE refresh happens as the 72h mark is reached (small grace for late cron
+  // runs). After that the spread is locked for everyone, so nobody sees a line
+  // that others didn't.
+  if (msToKick > WINDOW_HOURS * 3600e3 || msToKick <= (WINDOW_HOURS - GRACE_HOURS) * 3600e3) return null;
+  // Only games whose initial line was set BEFORE the 72h mark are refreshed.
+  // Games added inside the window (or legacy games with no timestamp) keep their line.
+  if (!game.lineSetAt || game.lineSetAt > kick - WINDOW_HOURS * 3600e3) return null;
   const ev = findEvent(game, events);
   if (!ev) return { ...game, lineRefreshError: "no Odds API match" };
   const evHomeIsOurHome = normName(ev.home_team) === normName(game.home);
@@ -85,7 +94,7 @@ async function main() {
     if (!snap.exists) continue;
     const wk = JSON.parse(snap.data().value);
     if (wk.graded) continue;
-    if ((wk.games || []).some((g) => refreshGame(g, [], now) !== null || (!g.lineRefreshedAt && g.kickoffISO && new Date(g.kickoffISO) > now && new Date(g.kickoffISO) - now <= WINDOW_HOURS * 3600e3))) due.push(w);
+    if ((wk.games || []).some((g) => refreshGame(g, [], now) !== null)) due.push(w);
   }
   if (!due.length) { console.log("nothing due"); return; }
 

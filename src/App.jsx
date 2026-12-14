@@ -1360,12 +1360,13 @@ export default function App() {
       existing.games.forEach((g) => (scoreMap[g.id] = { homeScore: g.homeScore, awayScore: g.awayScore }));
       payload.games = games.map((g) => ({
         ...g,
+        lineSetAt: g.lineSetAt || Date.now(), // when the initial spread was set (the scheduled refresh checks this)
         homeScore: scoreMap[g.id]?.homeScore ?? null,
         awayScore: scoreMap[g.id]?.awayScore ?? null,
       }));
       payload.graded = payload.games.every((g) => g.homeScore != null && g.awayScore != null);
     } else {
-      payload.games = games.map((g) => ({ ...g, homeScore: null, awayScore: null }));
+      payload.games = games.map((g) => ({ ...g, lineSetAt: g.lineSetAt || Date.now(), homeScore: null, awayScore: null }));
       payload.graded = false;
     }
     const r = await storage.set(`week:${weekNum}:games`, JSON.stringify(payload), true).catch(() => null);
