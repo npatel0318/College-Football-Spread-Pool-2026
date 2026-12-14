@@ -103,6 +103,18 @@ function spreadLabel(game, side) {
   return { team: team || (side === "home" ? "Home" : "Away"), num };
 }
 
+// "ALA -6.5 → -9.5" style text for a game whose line was auto-refreshed.
+function lineChangeText(g) {
+  const lc = g?.lineChange;
+  if (!lc) return null;
+  const abbr = (side) => (side === "home" ? (g.homeAbbr || g.home) : (g.awayAbbr || g.away));
+  const fmt = (n) => (Number(n) === 0 ? "PK" : `-${n}`);
+  if (lc.fromFavorite === lc.toFavorite) {
+    return `${abbr(lc.toFavorite)} ${fmt(lc.fromSpread)} → ${fmt(lc.toSpread)}`;
+  }
+  return `${abbr(lc.fromFavorite)} ${fmt(lc.fromSpread)} → ${abbr(lc.toFavorite)} ${fmt(lc.toSpread)}`;
+}
+
 function normalizeTeam(s) {
   return (s || "")
     .toLowerCase()
@@ -1184,6 +1196,21 @@ export default function App() {
     return Date.now() >= kickoffMs;
   }
 
+  // "Got it" on the line-change banner: remember which line changes this member has seen.
+  async function ackLineChanges(weekNum, gameIds) {
+    const mySlug = slugify(myName);
+    const existing = picksCache[weekNum]?.[mySlug] || {};
+    const games = weekCache[weekNum]?.games || [];
+    const lineAck = { ...(existing.lineAck || {}) };
+    gameIds.forEach((id) => {
+      const g = games.find((x) => x.id === id);
+      if (g?.lineChange?.at) lineAck[id] = g.lineChange.at;
+    });
+    const payload = { ...existing, name: myName, lineAck };
+    const r = await storage.set(`week:${weekNum}:picks:${mySlug}`, JSON.stringify(payload), true).catch(() => null);
+    if (r) setPicksCache((prev) => ({ ...prev, [weekNum]: { ...(prev[weekNum] || {}), [mySlug]: payload } }));
+  }
+
   async function savePick(weekNum, gameId, side) {
     // Guard: reject picks on games that have already kicked off
     if (isGameLockedNow(weekNum, gameId)) {
@@ -1210,6 +1237,9 @@ export default function App() {
     // Preserve every other field on the pick doc (underdogPick, underdogResult,
     // underdogResultManual, etc.) — only picks/lock change here.
     const payload = { ...existing, name: myName, picks: updatedPicks, lockedGameId: newLockedGameId, submittedAt: Date.now() };
+    // Making/changing a pick means they've seen the current line.
+    const pickedGame = (weekCache[weekNum]?.games || []).find((x) => x.id === gameId);
+    if (pickedGame?.lineChange?.at) payload.lineAck = { ...(existing.lineAck || {}), [gameId]: pickedGame.lineChange.at };
     const r = await storage
       .set(`week:${weekNum}:picks:${mySlug}`, JSON.stringify(payload), true)
       .catch(() => null);
@@ -3116,6 +3146,7 @@ export default function App() {
             picksCache={picksCache}
             myName={myName}
             savePick={savePick}
+            ackLineChanges={ackLineChanges}
             savingGameId={savingGameId}
             slugToName={slugToName}
             toggleMyLock={toggleMyLock}
@@ -3668,7 +3699,7 @@ function LiveScorePanel({ game, data }) {
   );
 }
 
-function PicksTab({ leagueMeta, selectedWeek, week, weekLoading, picksCache, myName, savePick, savingGameId, slugToName, toggleMyLock, saveUnderdogPick, lastAutoCheckTime }) {
+function PicksTab({ leagueMeta, selectedWeek, week, weekLoading, picksCache, myName, savePick, ackLineChanges, savingGameId, slugToName, toggleMyLock, saveUnderdogPick, lastAutoCheckTime }) {
   const [viewMode, setViewMode] = useState("mine");
   const [autoLockTick, setAutoLockTick] = useState(0);
 
@@ -3886,6 +3917,36 @@ function PicksTab({ leagueMeta, selectedWeek, week, weekLoading, picksCache, myN
 
       {viewMode === "mine" && (
         <>
+      {/* Lines that were auto-refreshed before kickoff — picks are kept, but flag them for review */}
+      {(() => {
+        const ack = picksCache[selectedWeek]?.[mySlug]?.lineAck || {};
+        const open = week.games.filter((g) => g.lineChange && !autoLockedGameIds.has(g.id) && ack[g.id] !== g.lineChange.at);
+        if (!open.length) return null;
+        const mine = open.filter((g) => myPicks[g.id]);
+        return (
+          <div className="px-3 py-3 space-y-2" style={{ background: "rgba(217,164,65,0.12)", border: `1px solid ${COLORS.gold}` }}>
+            <div className="text-sm font-semibold" style={{ color: COLORS.goldBright }}>
+              {open.length === 1 ? "A line changed" : `${open.length} lines changed`} before kickoff
+            </div>
+            <div className="space-y-1">
+              {open.map((g) => (
+                <div key={g.id} className="cfb-mono text-xs" style={{ color: COLORS.chalk }}>
+                  {g.away} @ {g.home}: <b>{lineChangeText(g)}</b>
+                  {myPicks[g.id] ? <span style={{ color: COLORS.goldBright }}> · you picked {myPicks[g.id] === "home" ? g.home : g.away}</span> : null}
+                </div>
+              ))}
+            </div>
+            <div className="text-xs" style={{ color: COLORS.muted }}>
+              {mine.length ? "Your picks were kept. Re-tap a game to confirm or switch." : "Review the new lines before you pick."}
+            </div>
+            <button onClick={() => ackLineChanges(selectedWeek, open.map((g) => g.id))}
+              className="cfb-mono cfb-btn text-xs font-semibold px-3 py-2"
+              style={{ border: `1px solid ${COLORS.gold}`, color: COLORS.goldBright }}>
+              Got it
+            </button>
+          </div>
+        );
+      })()}
       {/* Live running record — updates as each game finishes */}
       {myPickedCount > 0 && (myRecord.wins + myRecord.losses + myRecord.pushes) > 0 && !week.graded && (
         <div
@@ -3958,6 +4019,11 @@ function PicksTab({ leagueMeta, selectedWeek, week, weekLoading, picksCache, myN
                       </span>
                     )}
                   </div>
+                  {g.lineChange && (
+                    <div className="cfb-mono text-xs mb-1.5 px-2 py-1 inline-block" style={{ background: "rgba(217,164,65,0.12)", border: `1px solid ${COLORS.gold}`, color: COLORS.goldBright }}>
+                      Line moved: {lineChangeText(g)}
+                    </div>
+                  )}
                   {/* Away @ Home / Away vs. Home line */}
                   <div
                     className="cfb-mono mb-2"
@@ -6495,17 +6561,18 @@ function GamesManager({ leagueMeta, weekCache, loadWeek, saveWeekGames, cleanOrp
       const noLine = [];
       for (const ev of data) {
         const home = ev.home_team, away = ev.away_team;
-        // Scan every bookmaker (not just the first) for a usable spreads market.
-        let homeOut = null, awayOut = null;
+        // Consensus line: median of every bookmaker's home spread (rounded to .5).
+        // The scheduled refresh uses the same method so only real moves show up.
+        const pts = [];
         for (const bk of ev.bookmakers || []) {
           const m = bk.markets?.find((mk) => mk.key === "spreads");
-          if (!m) continue;
-          const h = m.outcomes?.find((o) => o.name === home);
-          const a2 = m.outcomes?.find((o) => o.name === away);
-          if (h && a2 && typeof h.point === "number") { homeOut = h; awayOut = a2; break; }
+          const h = m?.outcomes?.find((o) => o.name === home);
+          if (h && typeof h.point === "number") pts.push(h.point);
         }
-        if (!homeOut || !awayOut) { noLine.push(`${away} @ ${home}`); continue; }
-        const homePoint = homeOut.point;
+        if (!pts.length) { noLine.push(`${away} @ ${home}`); continue; }
+        pts.sort((a, b) => a - b);
+        const mid = pts.length % 2 ? pts[(pts.length - 1) / 2] : (pts[pts.length / 2 - 1] + pts[pts.length / 2]) / 2;
+        const homePoint = Math.round(mid * 2) / 2;
         const homeKey = home.toLowerCase(), awayKey = away.toLowerCase();
         const ht = espnTeams[homeKey] || {}, at = espnTeams[awayKey] || {};
         const homeConf = ht.conference || "", awayConf = at.conference || "";
