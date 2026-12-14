@@ -2952,11 +2952,18 @@ export default function App() {
     // the slate grades, so limiting to ungraded weeks causes missed auto-scores.
     const cachedWeeks = leagueMeta.weeks.filter((w) => weekCache[w]);
     const ungradedWeeks = cachedWeeks.filter((w) => !weekCache[w].graded);
-    if (!cachedWeeks.length) return;
+    // Weeks nobody has opened this session aren't cached yet. Load them so every
+    // ungraded week is covered even when members are all looking at a newer week;
+    // they get graded on the next check (a few minutes at most).
+    const uncachedWeeks = leagueMeta.weeks.filter((w) => weekCache[w] === undefined);
+    if (!cachedWeeks.length && !uncachedWeeks.length) return;
 
     checkInProgressRef.current = true;
     lastCheckTimeRef.current = now;
     setLastAutoCheckTime(now);
+    for (const w of uncachedWeeks) {
+      await loadWeek(w, false);
+    }
     for (const w of ungradedWeeks) {
       await autoGradeWeek(w);
     }
