@@ -4884,7 +4884,7 @@ function PicksGrid({ leagueMeta, week, picksCache, slugToName, hideUntilKickoff,
       {hideUntilKickoff && !week.locked && (
         <div className="cfb-mono text-xs mb-2" style={{ color: COLORS.muted }}>
           <Lock size={10} style={{ display: "inline", verticalAlign: "middle", marginRight: 4 }} />
-          picks hidden until each game kicks off
+          picks hidden until each game kicks off · <CheckCircle2 size={10} style={{ display: "inline", verticalAlign: "middle", color: COLORS.goldBright }} /> = pick made
         </div>
       )}
       <div className="overflow-x-auto cfb-scroll" style={{ border: `1px solid ${COLORS.line}` }}>
@@ -4961,9 +4961,13 @@ function PicksGrid({ leagueMeta, week, picksCache, slugToName, hideUntilKickoff,
                   {/* Member pick cells */}
                   {members.map((m) => {
                     if (!revealed) {
+                      // Hidden until kickoff: show only WHETHER they've picked, never the side.
+                      const picked = !!picksCache[slugify(m)]?.picks?.[g.id];
                       return (
-                        <td key={m} className="px-1 py-1.5 text-center" style={{ color: COLORS.muted }}>
-                          <Lock size={9} />
+                        <td key={m} className="px-1 py-1.5 text-center" title={picked ? "Pick made" : "No pick yet"}>
+                          {picked
+                            ? <CheckCircle2 size={12} style={{ color: COLORS.goldBright, display: "inline" }} />
+                            : <span style={{ color: COLORS.muted, fontSize: "0.65rem" }}>—</span>}
                         </td>
                       );
                     }
@@ -5008,9 +5012,12 @@ function PicksGrid({ leagueMeta, week, picksCache, slugToName, hideUntilKickoff,
               </td>
               {members.map((m) => {
                 if (hideUntilKickoff && !week.locked && !week.graded) {
+                  const picked = !!picksCache[slugify(m)]?.underdogPick;
                   return (
-                    <td key={m} className="px-1 py-1.5 text-center" style={{ color: COLORS.muted }}>
-                      <Lock size={9} />
+                    <td key={m} className="px-1 py-1.5 text-center" title={picked ? "Pick made" : "No pick yet"}>
+                      {picked
+                        ? <CheckCircle2 size={12} style={{ color: COLORS.goldBright, display: "inline" }} />
+                        : <span style={{ color: COLORS.muted, fontSize: "0.65rem" }}>—</span>}
                     </td>
                   );
                 }
