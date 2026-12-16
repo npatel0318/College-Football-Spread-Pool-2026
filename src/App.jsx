@@ -115,6 +115,60 @@ function lineChangeText(g) {
   return `${abbr(lc.fromFavorite)} ${fmt(lc.fromSpread)} → ${abbr(lc.toFavorite)} ${fmt(lc.toSpread)}`;
 }
 
+// ── Scheduled-line-refresh logic (mirrors scripts/refresh-lines.mjs) ─────────
+const LR_WINDOW_H = 72, LR_GRACE_H = 6;
+const lrNorm = (s) => String(s || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9 ]/g, " ").replace(/\s+/g, " ").trim();
+function lrConsensus(ev) {
+  const pts = [];
+  for (const bk of ev.bookmakers || []) {
+    const m = (bk.markets || []).find((x) => x.key === "spreads");
+    const h = m?.outcomes?.find((o) => o.name === ev.home_team);
+    if (h && typeof h.point === "number") pts.push(h.point);
+  }
+  if (!pts.length) return null;
+  pts.sort((a, b) => a - b);
+  const mid = pts.length % 2 ? pts[(pts.length - 1) / 2] : (pts[pts.length / 2 - 1] + pts[pts.length / 2]) / 2;
+  return Math.round(mid * 2) / 2;
+}
+function lrFindEvent(game, events) {
+  const h = lrNorm(game.home), a = lrNorm(game.away);
+  const t = game.kickoffISO ? new Date(game.kickoffISO).getTime() : null;
+  return events.find((ev) => {
+    const eh = lrNorm(ev.home_team), ea = lrNorm(ev.away_team);
+    if (!((eh === h && ea === a) || (eh === a && ea === h))) return false;
+    return !(t && Math.abs(new Date(ev.commence_time).getTime() - t) > 36 * 3600e3);
+  }) || null;
+}
+// "due" | "refreshed" | "waiting" | "locked-late" | "locked-original" | "started" | "no-kickoff"
+function lrStatus(g, now = Date.now()) {
+  if (g.lineRefreshedAt) return "refreshed";
+  if (!g.kickoffISO) return "no-kickoff";
+  const kick = new Date(g.kickoffISO).getTime();
+  const ms = kick - now;
+  if (ms <= 0) return "started";
+  if (!g.lineSetAt || g.lineSetAt > kick - LR_WINDOW_H * 3600e3) return "locked-original";
+  if (ms > LR_WINDOW_H * 3600e3) return "waiting";
+  if (ms <= (LR_WINDOW_H - LR_GRACE_H) * 3600e3) return "locked-late";
+  return "due";
+}
+function lrRefreshGame(game, events, now = Date.now()) {
+  if (lrStatus(game, now) !== "due") return null;
+  const ev = lrFindEvent(game, events);
+  if (!ev) return { ...game, lineRefreshError: "no Odds API match" };
+  let point = lrConsensus(ev);
+  if (point == null) return { ...game, lineRefreshError: "no spread posted" };
+  if (lrNorm(ev.home_team) !== lrNorm(game.home)) point = -point;
+  const toFavorite = point < 0 ? "home" : "away";
+  const toSpread = Math.abs(point);
+  const out = { ...game, lineRefreshedAt: now };
+  delete out.lineRefreshError;
+  if (toSpread !== Number(game.spread) || (toSpread !== 0 && toFavorite !== game.favorite)) {
+    out.lineChange = { fromSpread: Number(game.spread), fromFavorite: game.favorite, toSpread, toFavorite, at: now };
+    out.spread = toSpread; out.favorite = toFavorite;
+  }
+  return out;
+}
+
 function normalizeTeam(s) {
   return (s || "")
     .toLowerCase()
@@ -6530,6 +6584,42 @@ function GamesManager({ leagueMeta, weekCache, loadWeek, saveWeekGames, cleanOrp
     setConfirmingGames(null);
   }
 
+  // ── scheduled-line refresh: manual "run now" (same rules as the GitHub job) ──
+  const [lineBusy, setLineBusy] = useState(false);
+  const [lineMsg, setLineMsg] = useState(null);
+  async function refreshDueLinesNow() {
+    setLineMsg(null);
+    const key = localStorage.getItem("cfbpool:odds-api-key") || oddsKeyInput.trim();
+    if (!key) { setLineMsg("Enter and save your Odds API key first (see the Odds API section below)."); return; }
+    setLineBusy(true);
+    try {
+      const weeks = leagueMeta.weeks.filter((w) => weekCache[w] && !weekCache[w].graded);
+      const dueWeeks = weeks.filter((w) => weekCache[w].games.some((g) => lrStatus(g) === "due"));
+      if (!dueWeeks.length) { setLineMsg("Nothing due right now. Games refresh once, at 72 hours before kickoff."); return; }
+      const res = await fetch("https://api.the-odds-api.com/v4/sports/americanfootball_ncaaf/odds?" +
+        new URLSearchParams({ apiKey: key, regions: "us", markets: "spreads", oddsFormat: "american" }));
+      if (!res.ok) { setLineMsg(`Odds API error ${res.status}.`); return; }
+      const events = await res.json();
+      const now = Date.now();
+      let moved = 0, same = 0, failed = 0;
+      for (const w of dueWeeks) {
+        const wk = weekCache[w];
+        const games = wk.games.map((g) => {
+          const upd = lrRefreshGame(g, events, now);
+          if (!upd) return g;
+          if (upd.lineRefreshError) failed++; else if (upd.lineChange?.at === now) moved++; else same++;
+          return upd;
+        });
+        await saveWeekGames(w, games, wk.locked, wk.weekDates);
+      }
+      setLineMsg(`Done: ${moved} moved, ${same} unchanged${failed ? `, ${failed} couldn't be matched or have no spread yet` : ""}.`);
+    } catch (e) {
+      setLineMsg(`Error: ${e?.message || "unknown"}`);
+    } finally {
+      setLineBusy(false);
+    }
+  }
+
   // ── fetch from Odds API ───────────────────────────────────────────────────
   async function fetchOddsApiWeek() {
     setOddsError(null);
@@ -6933,6 +7023,39 @@ function GamesManager({ leagueMeta, weekCache, loadWeek, saveWeekGames, cleanOrp
         <div className="cfb-mono text-xs uppercase mb-1" style={{ color: COLORS.chalkDim }}>Week number</div>
         <FieldInput type="number" value={weekNumInput} onChange={setWeekNumInput} placeholder="e.g. 1" />
       </div>
+
+      {/* ── Line refresh status (72h rule) ── */}
+      {selectedWeek != null && currentWeekData && currentWeekData.games?.some((g) => g.kickoffISO) && (
+        <div className="px-3 py-3 space-y-2" style={{ border: `1px solid ${COLORS.lineStrong}` }}>
+          <div className="cfb-mono text-xs uppercase" style={{ color: COLORS.chalkDim }}>Line refresh (once, at 72h before kickoff)</div>
+          <div className="space-y-1">
+            {currentWeekData.games.filter((g) => g.kickoffISO).sort((a, b) => new Date(a.kickoffISO) - new Date(b.kickoffISO)).map((g) => {
+              const st = lrStatus(g);
+              const hrs = Math.max(0, (new Date(g.kickoffISO).getTime() - LR_WINDOW_H * 3600e3 - Date.now()) / 3600e3);
+              const label = {
+                refreshed: g.lineRefreshError ? `error: ${g.lineRefreshError}` : g.lineChange ? `refreshed — moved ${lineChangeText(g)}` : "refreshed — no change",
+                waiting: `refreshes in ${Math.floor(hrs / 24) ? Math.floor(hrs / 24) + "d " : ""}${Math.floor(hrs % 24)}h`,
+                due: g.lineRefreshError ? `due — ${g.lineRefreshError}` : "due now",
+                "locked-original": "locked at original line (added inside 72h)",
+                "locked-late": "missed window — locked at original line",
+                started: "kicked off", "no-kickoff": "no kickoff time",
+              }[st];
+              const color = st === "due" ? COLORS.goldBright : st === "locked-late" ? COLORS.red || COLORS.gold : COLORS.chalkDim;
+              return (
+                <div key={g.id} className="cfb-mono text-xs flex justify-between gap-2" style={{ color: COLORS.chalk }}>
+                  <span className="truncate">{g.away} @ {g.home}</span>
+                  <span className="flex-shrink-0" style={{ color }}>{label}</span>
+                </div>
+              );
+            })}
+          </div>
+          <SecondaryButton full disabled={lineBusy} onClick={refreshDueLinesNow}>
+            {lineBusy ? "Refreshing…" : "Refresh due lines now"}
+          </SecondaryButton>
+          {lineMsg && <div className="text-xs" style={{ color: COLORS.muted }}>{lineMsg}</div>}
+          <div className="text-xs" style={{ color: COLORS.muted }}>Only refreshes games at the 72h mark, using the same rules as the scheduled job. Never touches picks.</div>
+        </div>
+      )}
 
       {/* ── Lock / picks visibility (edit mode only) ── */}
       {selectedWeek != null && currentWeekData && (

@@ -1,7 +1,7 @@
 name: Refresh bowl lines
 on:
   schedule:
-    - cron: "17 * * * *"   # hourly; the script only acts on games 72h from kickoff
+    - cron: "*/10 * * * *"   # every 10 min (GitHub skips some runs); the script only acts on games at the 72h mark
   workflow_dispatch: {}
 jobs:
   refresh:
